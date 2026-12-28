@@ -13,8 +13,6 @@ import joblib
 import numpy as np
 import pandas as pd
 import streamlit as st
-from sklearn.experimental import enable_iterative_imputer  # noqa: F401
-from sklearn.impute import IterativeImputer
 
 # Columns excluded during model training
 EXCLUDE_COLS: List[str] = [
@@ -372,9 +370,34 @@ FEATURE_DEFINITIONS: Dict[str, List[Dict[str, Any]]] = {
 }
 
 
+class FittedImputer:
+    """Iterative imputation with parameters fitted once on the training cohort.
+
+    The parameters (medians and regression coefficients) are stored with the
+    model, so the app does not need the patient-level data.
+    """
+
+    def __init__(self, path: Path) -> None:
+        with np.load(path) as params:
+            self.medians = params["medians"]
+            self.features = params["feature"]
+            self.coefficients = params["coefficients"]
+            self.intercepts = params["intercepts"]
+
+    def transform(self, X: pd.DataFrame) -> np.ndarray:
+        values = X.to_numpy(dtype=float)
+        missing = np.isnan(values)
+        filled = np.where(missing, self.medians, values)
+        for feature, coefficients, intercept in zip(self.features, self.coefficients, self.intercepts):
+            rows = missing[:, feature]
+            if rows.any():
+                filled[rows, feature] = filled[rows] @ coefficients + intercept
+        return filled
+
+
 @st.cache_resource
-def load_artifacts() -> Tuple[object, object | None, pd.DataFrame, Dict[str, List[str]], pd.DataFrame, Dict]:
-    """Load trained model, metadata, and training dataset.
+def load_artifacts() -> Tuple[object, object | None, pd.DataFrame, FittedImputer, Dict[str, List[str]], Dict]:
+    """Load trained model, fitted imputer, and metadata.
 
     This function is cached to avoid reloading files from disk on every rerun.
     """
@@ -384,20 +407,20 @@ def load_artifacts() -> Tuple[object, object | None, pd.DataFrame, Dict[str, Lis
     model_path = artifacts_dir / "models" / "final_model.pkl"
     calibrator_path = artifacts_dir / "models" / "final_calibrator.pkl"
     mappings_path = artifacts_dir / "results" / "feature_mappings.csv"
-    feature_types_path = artifacts_dir / "results" / "feature_types.json"
+    imputer_path = artifacts_dir / "models" / "imputer_parameters.npz"
+    columns_path = artifacts_dir / "results" / "pipeline_columns.json"
     metrics_path = artifacts_dir / "results" / "metrics.json"
-    training_path = base_dir / "base4.csv"
 
     model = joblib.load(model_path)
     calibrator = joblib.load(calibrator_path) if calibrator_path.exists() else None
     feature_mappings = pd.read_csv(mappings_path)
-    with open(feature_types_path, "r", encoding="utf-8") as fh:
-        feature_types = json.load(fh)
+    imputer = FittedImputer(imputer_path)
+    with open(columns_path, "r", encoding="utf-8") as fh:
+        columns = json.load(fh)
     with open(metrics_path, "r", encoding="utf-8") as fh:
         metrics = json.load(fh)
-    training_df = pd.read_csv(training_path)
 
-    return model, calibrator, feature_mappings, feature_types, training_df, metrics
+    return model, calibrator, feature_mappings, imputer, columns, metrics
 
 
 def build_mapping_dict(feature_mappings: pd.DataFrame) -> Dict[str, Dict[str, float]]:
@@ -641,39 +664,20 @@ def main() -> None:
 def initialise_pipeline():
     """Load and cache all model artifacts and fitted preprocessors.
 
-    This function is cached to avoid reloading models and refitting
-    the imputer on every Streamlit rerun.
+    This function is cached to avoid reloading models on every Streamlit rerun.
     """
-    model, calibrator, feature_mapping_df, feature_types, training_df, metrics = load_artifacts()
+    model, calibrator, feature_mapping_df, imputer, columns, metrics = load_artifacts()
 
     mapping_dict = build_mapping_dict(feature_mapping_df)
-    X_train, indicator_columns = prepare_features(
-        training_df,
-        feature_mappings=mapping_dict,
-        missing_threshold=0.10,
-        model_columns=None,
-        indicator_columns=None,
-    )
-
-    imputer = IterativeImputer(
-        random_state=42,
-        max_iter=10,
-        initial_strategy="median", # median imputation for the variables not filled by the user on the UI (uses db from github repo)
-        imputation_order="ascending",
-    )
-    imputer.fit(X_train)
-
-    model_columns = X_train.columns.tolist()
-    feature_columns = determine_feature_columns(training_df)
 
     return {
         "model": model,
         "calibrator": calibrator,
         "imputer": imputer,
-        "model_columns": model_columns,
+        "model_columns": columns["model_columns"],
         "mapping_dict": mapping_dict,
-        "indicator_columns": indicator_columns,
-        "feature_columns": feature_columns,
+        "indicator_columns": columns["indicator_columns"],
+        "feature_columns": columns["feature_columns"],
         "metrics": metrics,
     }
 

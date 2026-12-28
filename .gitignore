@@ -44,3 +44,6 @@ Thumbs.db
 *.docx
 *.pptx
 results/production_imputed/visualizations/*_for_publication.svg
+
+# Patient-level data
+/base4.csv
